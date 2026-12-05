@@ -106,11 +106,22 @@ async function getAmfiNavs() {
   if (!AMFI_PROMISE) {
     AMFI_PROMISE = fetch("/api/navs")
       .then((r) => (r.ok ? r.json() : null))
-      .then((j) => { if (j && !j.error) AMFI_CACHE = j; return AMFI_CACHE; })
+            .then((j) => { if (j && !j.error && Object.keys(j).length > 0) AMFI_CACHE = j; return AMFI_CACHE; })
       .catch(() => null)
       .finally(() => { AMFI_PROMISE = null; });
   }
   return AMFI_PROMISE;
+}
+async function fetchLatestNav(code: number): Promise<any | null> {
+  for (const url of [`/api/nav?code=${code}`, `https://api.mfapi.in/mf/${code}/latest`]) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j?.data?.[0]?.nav) return j;
+    } catch { /* try next */ }
+  }
+  return null;
 }
 export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> {
   try {
@@ -135,8 +146,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
         NAV_CACHE.set(cacheKey, result);
         return result;
       }
-      const navRes = await fetch(`/api/nav/${overrideCode}`);
-      const navData = await navRes.json();
+      const navData = await fetchLatestNav(overrideCode);
       if (navData?.data?.[0]?.nav) {
         const nav = parseFloat(navData.data[0].nav);
         if (nav > 0 && nav < 100000) {
@@ -222,8 +232,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
       `Scheme code: ${best.schemeCode}. Consider hardcoding this.`
     );
 
-    const navRes = await fetch(`/api/nav/${best.schemeCode}`);
-    const navData = await navRes.json();
+    const navData = await fetchLatestNav(best.schemeCode);
 
     if (navData?.data?.[0]?.nav) {
       const nav = parseFloat(navData.data[0].nav);

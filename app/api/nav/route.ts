@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
-export async function GET(_req: Request, { params }: { params: any }) {
-  const { code } = await params;
+export async function GET(req: Request) {
+  const code = new URL(req.url).searchParams.get("code") || "";
   if (!/^\d+$/.test(code)) return NextResponse.json({ error: "bad code" }, { status: 400 });
   try {
     const res = await fetch(`https://api.mfapi.in/mf/${code}/latest`, {
