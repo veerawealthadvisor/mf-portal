@@ -98,7 +98,20 @@ function wordOverlapScore(original: string, candidate: string): number {
   origWords.forEach((w) => { if (candWords.has(w)) matched++; });
   return matched / origWords.size;
 }
+let AMFI_CACHE: Record<string, { nav: number; date: string }> | null = null;
+let AMFI_PROMISE: Promise<Record<string, { nav: number; date: string }> | null> | null = null;
 
+async function getAmfiNavs() {
+  if (AMFI_CACHE) return AMFI_CACHE;
+  if (!AMFI_PROMISE) {
+    AMFI_PROMISE = fetch("/api/navs")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (j && !j.error) AMFI_CACHE = j; return AMFI_CACHE; })
+      .catch(() => null)
+      .finally(() => { AMFI_PROMISE = null; });
+  }
+  return AMFI_PROMISE;
+}
 export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> {
   try {
     const cacheKey = squash(schemeName);
@@ -108,6 +121,20 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
     // ── Step 1: Hardcoded overrides ──
     const overrideCode = NORMALIZED_OVERRIDES[cacheKey];
     if (overrideCode) {
+            const amfi = await getAmfiNavs();
+      const hit = amfi?.[String(overrideCode)];
+      if (hit) {
+        const result: NAVResult = {
+          nav: hit.nav,
+          date: hit.date,
+          schemeName,
+          schemeCode: overrideCode,
+          matchConfidence: "high",
+          source: "hardcoded",
+        };
+        NAV_CACHE.set(cacheKey, result);
+        return result;
+      }
       const navRes = await fetch(`https://api.mfapi.in/mf/${overrideCode}/latest`);
       const navData = await navRes.json();
       if (navData?.data?.[0]?.nav) {
