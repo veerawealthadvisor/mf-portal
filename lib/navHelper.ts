@@ -135,7 +135,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
         NAV_CACHE.set(cacheKey, result);
         return result;
       }
-      const navRes = await fetch(`https://api.mfapi.in/mf/${overrideCode}/latest`);
+      const navRes = await fetch(`/api/nav/${overrideCode}`);
       const navData = await navRes.json();
       if (navData?.data?.[0]?.nav) {
         const nav = parseFloat(navData.data[0].nav);
@@ -222,7 +222,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
       `Scheme code: ${best.schemeCode}. Consider hardcoding this.`
     );
 
-    const navRes = await fetch(`https://api.mfapi.in/mf/${best.schemeCode}/latest`);
+    const navRes = await fetch(`/api/nav/${best.schemeCode}`);
     const navData = await navRes.json();
 
     if (navData?.data?.[0]?.nav) {
