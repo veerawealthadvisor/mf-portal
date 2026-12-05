@@ -47,19 +47,51 @@ export default function AdminDashboard() {
       setTransactions(allTxns || []);
       setLoading(false);
 
+      // ── NAV loading: throttled, cached per day, with retry pass ──────────
       setNavLoading(true);
-      const schemes = [...new Set((allTxns || []).map((t: any) => t.scheme_name))];
+
+      // Only fetch NAVs for schemes that still hold units
+      const unitsByScheme: Record<string, number> = {};
+      (allTxns || []).forEach((t: any) => {
+        unitsByScheme[t.scheme_name] =
+          (unitsByScheme[t.scheme_name] || 0) + (parseFloat(t.units) || 0);
+      });
+      const schemes = Object.keys(unitsByScheme).filter((s) => unitsByScheme[s] > 0.001);
+
       const navMap: any = {};
-      for (const scheme of schemes) {
+      const today = new Date().toISOString().slice(0, 10);
+
+      const loadNav = async (scheme: string): Promise<boolean> => {
         try {
-          const data = await getLiveNAV(scheme as string);
-          if (data) {
-            navMap[scheme] = data.nav;
-            setFundValues({ ...navMap });
-          }
-        } catch (e) {
-          console.log("NAV fetch failed for:", scheme);
+          const cached = localStorage.getItem(`nav:${today}:${scheme}`);
+          if (cached) { navMap[scheme] = parseFloat(cached); return true; }
+        } catch {}
+        const data = await getLiveNAV(scheme);
+        if (data) {
+          navMap[scheme] = data.nav;
+          try { localStorage.setItem(`nav:${today}:${scheme}`, String(data.nav)); } catch {}
+          return true;
         }
+        return false;
+      };
+
+      const failed: string[] = [];
+      for (const scheme of schemes) {
+        let ok = false;
+        try { ok = await loadNav(scheme); } catch {}
+        console.log("[NAV-CHECK]", scheme, ok ? navMap[scheme] : "NULL");
+        if (!ok) failed.push(scheme);
+        setFundValues({ ...navMap });
+        await new Promise((r) => setTimeout(r, 400));
+      }
+
+      // Second pass for anything that failed
+      for (const scheme of failed) {
+        await new Promise((r) => setTimeout(r, 1000));
+        let ok = false;
+        try { ok = await loadNav(scheme); } catch {}
+        console.log("[NAV-RETRY]", scheme, ok ? navMap[scheme] : "STILL NULL");
+        setFundValues({ ...navMap });
       }
       setNavLoading(false);
     };
@@ -82,7 +114,6 @@ export default function AdminDashboard() {
     fundUnitMap[key].invested += parseFloat(t.amount) || 0;
   });
 
-  // FIX 3: filter 0-unit funds from global top funds
   const activeFundUnitMap = Object.fromEntries(
     Object.entries(fundUnitMap).filter(([, d]: any) => d.units > 0.001)
   );
@@ -96,7 +127,6 @@ export default function AdminDashboard() {
   const totalGainPct = totalInvested > 0 ? (totalGain / totalInvested) * 100 : 0;
 
   // ── Investor summary ──────────────────────────────────────────────────────
-  // FIX 1: per-scheme invested fallback, filter 0-unit funds, correct fund count
   const investorSummary = investors.map((inv: any) => {
     const primaryTxns = transactions.filter((t: any) => t.can === inv.can);
     const childTxns   = inv.secondary_can
@@ -111,7 +141,6 @@ export default function AdminDashboard() {
       fundMap[t.scheme_name].invested += parseFloat(t.amount) || 0;
     });
 
-    // Only count funds still holding units
     const activeFunds = Object.fromEntries(
       Object.entries(fundMap).filter(([, d]: any) => d.units > 0.001)
     );
@@ -119,7 +148,7 @@ export default function AdminDashboard() {
     const invested     = allTxns.reduce((s, t) => s + (parseFloat(t.amount) || 0), 0);
     const currentValue = Object.entries(activeFunds).reduce((sum, [scheme, data]: any) => {
       const nav = fundValues[scheme];
-      return sum + (nav ? data.units * nav : data.invested); // per-scheme fallback
+      return sum + (nav ? data.units * nav : data.invested);
     }, 0);
 
     const gain    = currentValue - invested;
@@ -165,7 +194,6 @@ export default function AdminDashboard() {
     ? transactions.filter((t: any) => t.can === activeCAN)
     : [];
 
-  // FIX 2: build selectedFunds then filter out 0-unit funds
   const selectedFundsRaw: any = {};
   selectedTxns.forEach((t: any) => {
     if (!selectedFundsRaw[t.scheme_name])
@@ -178,10 +206,9 @@ export default function AdminDashboard() {
     Object.entries(selectedFundsRaw).filter(([, f]: any) => f.units > 0.001)
   );
 
-  // Computed stats for detail view — use activeSelectedFunds throughout
- const detailInvested = selectedTxns.reduce(
-  (s: number, t: any) => s + (parseFloat(t.amount) || 0), 0
-);
+  const detailInvested = selectedTxns.reduce(
+    (s: number, t: any) => s + (parseFloat(t.amount) || 0), 0
+  );
 
   const detailCurrentValue = Object.values(activeSelectedFunds).reduce((sum: number, f: any) => {
     const nav = fundValues[f.scheme];
@@ -599,30 +626,34 @@ export default function AdminDashboard() {
                             <td>
                               ₹{cv.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
                               <div>
-                                <span className={`gain-badge ${g >= 0 ? "pos" : "neg"}`}>
-                                  {g >= 0 ? "+" : ""}{gp.toFixed(1)}%
-                                </span>
+                                {nav ? (
+                                  <span className={`gain-badge ${g >= 0 ? "pos" : "neg"}`}>
+                                    {g >= 0 ? "+" : ""}{gp.toFixed(1)}%
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: "0.68rem", color: "var(--muted)" }}>NAV pending</span>
+                                )}
                               </div>
                             </td>
                           </tr>
                         );
                       })}
                     </tbody>
-<tfoot>
-  <tr style={{ borderTop: "2px solid var(--border)" }}>
-    <td style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
-      Total
-    </td>
-    <td></td>
-    <td style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
-      ₹{detailInvested.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
-    </td>
-    <td style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
-      ₹{detailCurrentValue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
-    </td>
-  </tr>
-</tfoot>
-</table>
+                    <tfoot>
+                      <tr style={{ borderTop: "2px solid var(--border)" }}>
+                        <td style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
+                          Total
+                        </td>
+                        <td></td>
+                        <td style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
+                          ₹{detailInvested.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+                        </td>
+                        <td style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--navy)", padding: "0.7rem 0.75rem" }}>
+                          ₹{detailCurrentValue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
                 </div>
 
                 <div className="section-card">
