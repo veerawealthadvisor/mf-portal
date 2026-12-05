@@ -1,5 +1,8 @@
-// Fetches live NAV from mfapi.in for a given scheme name
-// Hardcoded scheme codes (matched ignoring spaces/dashes/punctuation) + fuzzy search fallback
+// Fetches live NAV from mfapi.in for a given scheme name.
+// Uses hardcoded scheme codes (matched ignoring spaces/dashes/punctuation)
+// with a fuzzy-search fallback for funds not yet hardcoded.
+// NAV requests go through /api/nav (server proxy, avoids CORS/throttling),
+// falling back to a direct mfapi.in call if the proxy fails.
 
 interface MFApiSearchResult {
   schemeCode: number;
@@ -16,6 +19,9 @@ interface NAVResult {
 }
 
 // ── HARDCODED SCHEME CODES ──────────────────────────────────────────────────
+// Exact mfapi.in scheme codes for all currently recommended Regular plan funds.
+// When a new fund appears in uploads that isn't here, the system falls back to
+// fuzzy search and logs a warning so you know to add it here.
 const SCHEME_CODE_OVERRIDES: Record<string, number> = {
   "axis nifty 100 index fund regular growth":                                          147665,
   "axis short duration fund - growth":                                                 112354,
@@ -65,14 +71,14 @@ const SCHEME_CODE_OVERRIDES: Record<string, number> = {
 };
 
 // Squash: lowercase, strip everything except letters/digits.
-// Makes "Fund  - Regular" and "Fund-Regular" and "fund regular" all identical.
+// Makes "Fund  - Regular", "Fund-Regular" and "fund regular" all identical.
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 const NORMALIZED_OVERRIDES: Record<string, number> = Object.fromEntries(
   Object.entries(SCHEME_CODE_OVERRIDES).map(([k, v]) => [squash(k), v])
 );
 
-// Simple in-memory cache so the same scheme isn't fetched repeatedly
+// In-memory cache so the same scheme isn't fetched repeatedly in one session
 const NAV_CACHE = new Map<string, NAVResult>();
 
 // Words that don't help identify a fund — strip before comparing
@@ -98,20 +104,8 @@ function wordOverlapScore(original: string, candidate: string): number {
   origWords.forEach((w) => { if (candWords.has(w)) matched++; });
   return matched / origWords.size;
 }
-let AMFI_CACHE: Record<string, { nav: number; date: string }> | null = null;
-let AMFI_PROMISE: Promise<Record<string, { nav: number; date: string }> | null> | null = null;
 
-async function getAmfiNavs() {
-  if (AMFI_CACHE) return AMFI_CACHE;
-  if (!AMFI_PROMISE) {
-    AMFI_PROMISE = fetch("/api/navs")
-      .then((r) => (r.ok ? r.json() : null))
-            .then((j) => { if (j && !j.error && Object.keys(j).length > 0) AMFI_CACHE = j; return AMFI_CACHE; })
-      .catch(() => null)
-      .finally(() => { AMFI_PROMISE = null; });
-  }
-  return AMFI_PROMISE;
-}
+// Fetch latest NAV for a scheme code: own server proxy first, direct mfapi second
 async function fetchLatestNav(code: number): Promise<any | null> {
   for (const url of [`/api/nav?code=${code}`, `https://api.mfapi.in/mf/${code}/latest`]) {
     try {
@@ -119,33 +113,22 @@ async function fetchLatestNav(code: number): Promise<any | null> {
       if (!r.ok) continue;
       const j = await r.json();
       if (j?.data?.[0]?.nav) return j;
-    } catch { /* try next */ }
+    } catch {
+      /* try next */
+    }
   }
   return null;
 }
+
 export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> {
   try {
     const cacheKey = squash(schemeName);
     const cached = NAV_CACHE.get(cacheKey);
     if (cached) return cached;
 
-    // ── Step 1: Hardcoded overrides ──
+    // ── Step 1: Hardcoded overrides (fast, accurate) ──
     const overrideCode = NORMALIZED_OVERRIDES[cacheKey];
     if (overrideCode) {
-            const amfi = await getAmfiNavs();
-      const hit = amfi?.[String(overrideCode)];
-      if (hit) {
-        const result: NAVResult = {
-          nav: hit.nav,
-          date: hit.date,
-          schemeName,
-          schemeCode: overrideCode,
-          matchConfidence: "high",
-          source: "hardcoded",
-        };
-        NAV_CACHE.set(cacheKey, result);
-        return result;
-      }
       const navData = await fetchLatestNav(overrideCode);
       if (navData?.data?.[0]?.nav) {
         const nav = parseFloat(navData.data[0].nav);
@@ -215,6 +198,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
     scored.sort((a, b) => b.totalScore - a.totalScore);
     const best = scored[0];
 
+    // Reject low-confidence matches — better to show invested amount than a wrong NAV
     if (best.overlap < 0.6) {
       console.warn(
         `[NAV] Low-confidence match rejected for "${schemeName}" — best was "${best.schemeName}" ` +
