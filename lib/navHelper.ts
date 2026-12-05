@@ -1,5 +1,5 @@
 // Fetches live NAV from mfapi.in for a given scheme name
-// Includes hardcoded scheme codes for known funds + fuzzy search fallback for new funds
+// Hardcoded scheme codes (matched ignoring spaces/dashes/punctuation) + fuzzy search fallback
 
 interface MFApiSearchResult {
   schemeCode: number;
@@ -16,9 +16,6 @@ interface NAVResult {
 }
 
 // ── HARDCODED SCHEME CODES ──────────────────────────────────────────────────
-// Exact mfapi.in scheme codes for all currently recommended Regular plan funds.
-// When a new fund appears in uploads that isn't here, the system falls back to
-// fuzzy search and logs a warning so you know to add it here.
 const SCHEME_CODE_OVERRIDES: Record<string, number> = {
   "axis nifty 100 index fund regular growth":                                          147665,
   "axis short duration fund - growth":                                                 112354,
@@ -27,7 +24,7 @@ const SCHEME_CODE_OVERRIDES: Record<string, number> = {
   "bandhan low duration fund-growth-(regular plan)":                                   108632,
   "bandhan money market fund--growth-(regular plan)":                                  108756,
   "bandhan small cap fund regular plan-growth":                                        147944,
-  "edelweiss nifty midcap150 momentum 50 index fund- regular plan growth - growth":   150900,
+  "edelweiss nifty midcap150 momentum 50 index fund- regular plan growth - growth":    150900,
   "hdfc large and mid cap fund- regular plan-growth":                                  130496,
   "icici prudential banking and financial services fund - regular plan - growth":      109445,
   "icici prudential nifty bank index fund - growth":                                   149859,
@@ -50,15 +47,33 @@ const SCHEME_CODE_OVERRIDES: Record<string, number> = {
   "tata ethical fund regular plan - growth":                                           100415,
   "tata short term bond fund regular plan - growth":                                   101548,
   "tata ultra short term fund - regular plan - growth":                                146070,
-  "axis short term fund - regular growth - growth":                                    112354, // ⚠️ new
-  "axis ultra short to short term fund - regular growth - growth":                     112214, // ⚠️ new
-  "bandhan ultra short to short term fund-regular plan-growth":                        108632, // ⚠️ new
-  "invesco india ultra short term fund - regular plan - growth":                       114359, // ⚠️ new
-  "kotak mid cap fund -growth":                                                        104908, // ⚠️ new
-  "invesco india ultra short to short term fund - growth option":              104726, // ⚠️ alias
-"nippon india ultra short term fund - growth option - growth plan-growth":   143493, // ⚠️ alias
-"tata short term fund regular plan - growth":                                101548, // ⚠️ alias
+  // ── Aliases added August 2026 ──
+  "axis short term fund - regular growth - growth":                                    112354,
+  "axis ultra short to short term fund - regular growth - growth":                     112214,
+  "bandhan ultra short to short term fund-regular plan-growth":                        108632,
+  "invesco india ultra short term fund - regular plan - growth":                       114359,
+  "kotak mid cap fund -growth":                                                        104908,
+  "invesco india ultra short to short term fund - growth option":                      104726,
+  "nippon india ultra short term fund - growth option - growth plan-growth":           143493,
+  "tata short term fund regular plan - growth":                                        101548,
+  // ── Name variants used in classification list ──
+  "invesco india smallcap fund - regular plan - growth":                               145139,
+  "tata digital india fund-regular plan-growth":                                       135797,
+  "tata ethical fund-regular plan - growth option":                                    100415,
+  "tata short term bond fund -regular plan- growth option":                            101548,
+  "tata ultra short term fund-regular plan-growth":                                    146070,
 };
+
+// Squash: lowercase, strip everything except letters/digits.
+// Makes "Fund  - Regular" and "Fund-Regular" and "fund regular" all identical.
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const NORMALIZED_OVERRIDES: Record<string, number> = Object.fromEntries(
+  Object.entries(SCHEME_CODE_OVERRIDES).map(([k, v]) => [squash(k), v])
+);
+
+// Simple in-memory cache so the same scheme isn't fetched repeatedly
+const NAV_CACHE = new Map<string, NAVResult>();
 
 // Words that don't help identify a fund — strip before comparing
 const STOP_WORDS = new Set([
@@ -86,15 +101,19 @@ function wordOverlapScore(original: string, candidate: string): number {
 
 export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> {
   try {
-    // ── Step 1: Check hardcoded overrides first (fast, accurate) ──
-    const overrideCode = SCHEME_CODE_OVERRIDES[schemeName.toLowerCase().trim().replace(/\s+/g, " ").replace(/–/g, "-")];
+    const cacheKey = squash(schemeName);
+    const cached = NAV_CACHE.get(cacheKey);
+    if (cached) return cached;
+
+    // ── Step 1: Hardcoded overrides ──
+    const overrideCode = NORMALIZED_OVERRIDES[cacheKey];
     if (overrideCode) {
       const navRes = await fetch(`https://api.mfapi.in/mf/${overrideCode}/latest`);
       const navData = await navRes.json();
       if (navData?.data?.[0]?.nav) {
         const nav = parseFloat(navData.data[0].nav);
         if (nav > 0 && nav < 100000) {
-          return {
+          const result: NAVResult = {
             nav,
             date: navData.data[0].date,
             schemeName,
@@ -102,14 +121,19 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
             matchConfidence: "high",
             source: "hardcoded",
           };
+          NAV_CACHE.set(cacheKey, result);
+          return result;
         }
       }
+      // Code is known but the fetch failed — do NOT fuzzy-search (could pick a wrong fund)
+      console.warn(`[NAV] Hardcoded code ${overrideCode} found for "${schemeName}" but NAV fetch failed.`);
+      return null;
     }
 
-    // ── Step 2: Fuzzy search fallback for NEW funds not yet hardcoded ──
+    // ── Step 2: Fuzzy search fallback for funds not yet hardcoded ──
     console.warn(
       `[NAV] "${schemeName}" not in hardcoded map — falling back to fuzzy search. ` +
-      `If this fund is added permanently, add its scheme code to SCHEME_CODE_OVERRIDES in navHelper.ts.`
+      `Add its scheme code to SCHEME_CODE_OVERRIDES in navHelper.ts.`
     );
 
     const query = schemeName
@@ -154,7 +178,6 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
     scored.sort((a, b) => b.totalScore - a.totalScore);
     const best = scored[0];
 
-    // Reject low-confidence matches — better to show invested amount than wrong NAV
     if (best.overlap < 0.6) {
       console.warn(
         `[NAV] Low-confidence match rejected for "${schemeName}" — best was "${best.schemeName}" ` +
@@ -181,7 +204,7 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
         console.warn(`[NAV] Suspicious NAV value (${nav}) for "${schemeName}" — rejecting.`);
         return null;
       }
-      return {
+      const result: NAVResult = {
         nav,
         date: navData.data[0].date,
         schemeName: best.schemeName,
@@ -189,6 +212,8 @@ export async function getLiveNAV(schemeName: string): Promise<NAVResult | null> 
         matchConfidence,
         source: "search",
       };
+      NAV_CACHE.set(cacheKey, result);
+      return result;
     }
 
     return null;
